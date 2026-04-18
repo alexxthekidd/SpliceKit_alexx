@@ -48,6 +48,7 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
     SpliceKitTranscriptEngineFCPNative = 0,   // FCP's built-in AASpeechAnalyzer (fast, on-device)
     SpliceKitTranscriptEngineAppleSpeech,     // SFSpeechRecognizer (slower, network-capable)
     SpliceKitTranscriptEngineParakeet,        // NVIDIA Parakeet TDT 0.6B via FluidAudio (on-device, auto-downloads)
+    SpliceKitTranscriptEngineWhisperKit,      // WhisperKit/MacWhisper CoreML models (on-device, openai_whisper-large-v3)
 };
 
 @interface SpliceKitTranscriptPanel : NSObject

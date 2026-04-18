@@ -575,7 +575,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // Engine selector
     self.enginePopup = [[NSPopUpButton alloc] init];
     self.enginePopup.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.enginePopup addItemsWithTitles:@[@"FCP Native", @"Apple Speech", @"Parakeet v3", @"Parakeet v2"]];
+    [self.enginePopup addItemsWithTitles:@[@"FCP Native", @"Apple Speech", @"Parakeet v3", @"Parakeet v2", @"WhisperKit"]];
     self.enginePopup.target = self;
     self.enginePopup.action = @selector(engineChanged:);
     self.enginePopup.font = [NSFont systemFontOfSize:11];
@@ -947,7 +947,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     } mutableCopy];
 
     NSString *engineName = (self.engine == SpliceKitTranscriptEngineFCPNative) ? @"fcpNative" :
-                           (self.engine == SpliceKitTranscriptEngineParakeet) ? @"parakeet" : @"appleSpeech";
+                           (self.engine == SpliceKitTranscriptEngineParakeet) ? @"parakeet" :
+                           (self.engine == SpliceKitTranscriptEngineWhisperKit) ? @"whisperKit" : @"appleSpeech";
     section[@"engine"] = engineName;
     if (self.engine == SpliceKitTranscriptEngineParakeet) {
         section[@"parakeetModel"] = self.parakeetModelVersion ?: @"v3";
@@ -1075,6 +1076,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.engine = SpliceKitTranscriptEngineFCPNative;
     } else if ([engineName isEqualToString:@"appleSpeech"]) {
         self.engine = SpliceKitTranscriptEngineAppleSpeech;
+    } else if ([engineName isEqualToString:@"whisperKit"]) {
+        self.engine = SpliceKitTranscriptEngineWhisperKit;
     } else {
         self.engine = SpliceKitTranscriptEngineParakeet;
     }
@@ -1096,6 +1099,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         } else if (self.engine == SpliceKitTranscriptEngineParakeet) {
             NSString *title = [self.parakeetModelVersion isEqualToString:@"v2"] ? @"Parakeet v2" : @"Parakeet v3";
             [self.enginePopup selectItemWithTitle:title];
+        } else if (self.engine == SpliceKitTranscriptEngineWhisperKit) {
+            [self.enginePopup selectItemWithTitle:@"WhisperKit"];
         } else {
             [self.enginePopup selectItemWithTitle:@"FCP Native"];
         }
@@ -1162,6 +1167,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             self.parakeetModelVersion = @"v3";
             SpliceKit_log(@"[Transcript] Engine switched to Parakeet v3 (Multilingual)");
         }
+    } else if ([selected isEqualToString:@"WhisperKit"]) {
+        self.engine = SpliceKitTranscriptEngineWhisperKit;
+        SpliceKit_log(@"[Transcript] Engine switched to WhisperKit (CoreML on-device, large-v3)");
     } else {
         self.engine = SpliceKitTranscriptEngineFCPNative;
         SpliceKit_log(@"[Transcript] Engine switched to FCP Native (AASpeechAnalyzer)");
@@ -1195,6 +1203,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.speakerDetectionCheckbox.state = NSControlStateValueOff;
         self.speakerDetectionEnabled = NO;
         self.speakerDetectionCheckbox.toolTip = @"Speaker detection requires macOS 26 or later";
+    } else if (self.engine == SpliceKitTranscriptEngineWhisperKit) {
+        // WhisperKit: no built-in diarization
+        self.speakerDetectionCheckbox.enabled = NO;
+        self.speakerDetectionCheckbox.state = NSControlStateValueOff;
+        self.speakerDetectionEnabled = NO;
+        self.speakerDetectionCheckbox.toolTip = @"Speaker detection not available with WhisperKit engine";
     } else {
         // FCP Native: no diarization
         self.speakerDetectionCheckbox.enabled = NO;
@@ -1867,6 +1881,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         [self performFCPNativeTranscription];
     } else if (self.engine == SpliceKitTranscriptEngineParakeet) {
         [self performParakeetTranscription];
+    } else if (self.engine == SpliceKitTranscriptEngineWhisperKit) {
+        [self performWhisperKitTranscription];
     } else {
         [self performAppleSpeechTranscription];
     }
@@ -3198,6 +3214,338 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             transcribableClips.count,
             self.errorMessage);
         [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
+    });
+}
+
+
+#pragma mark - WhisperKit Transcription (CoreML via whisper-cli)
+
+- (void)performWhisperKitTranscription {
+    SpliceKit_log(@"[Transcript] ────────────────────────────────────────");
+    SpliceKit_log(@"[Transcript] Starting WhisperKit transcription (CoreML on-device)");
+
+    NSString *modelPath = @"/Users/alexxkidd/Library/Application Support/MacWhisper/models/whisperkit/models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3-v20240930";
+
+    // Verify model exists
+    BOOL isDir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:modelPath isDirectory:&isDir] || !isDir) {
+        NSString *msg = [NSString stringWithFormat:
+            @"WhisperKit model not found at:\n%@\n\n"
+            @"Make sure MacWhisper has downloaded the \'openai_whisper-large-v3-v20240930\' model.",
+            modelPath];
+        [self setErrorState:msg];
+        SpliceKit_log(@"[Transcript] ERROR: WhisperKit model not found at: %@", modelPath);
+        return;
+    }
+    SpliceKit_log(@"[Transcript] WhisperKit model found at: %@", modelPath);
+
+    // Find whisper-cli binary (bundled with MacWhisper or Homebrew)
+    NSArray *whisperCLICandidates = @[
+        @"/usr/local/bin/whisper-cli",
+        @"/opt/homebrew/bin/whisper-cli",
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/MacWhisper.app/Contents/MacOS/whisper-cli"],
+        @"/Applications/MacWhisper.app/Contents/MacOS/whisper-cli",
+        @"/usr/local/bin/whisper",
+        @"/opt/homebrew/bin/whisper",
+    ];
+
+    NSString *whisperCLI = nil;
+    for (NSString *candidate in whisperCLICandidates) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:candidate]) {
+            whisperCLI = candidate;
+            SpliceKit_log(@"[Transcript] Found whisper-cli at: %@", whisperCLI);
+            break;
+        }
+    }
+
+    if (!whisperCLI) {
+        [self setErrorState:
+            @"whisper-cli not found. WhisperKit requires a compatible CLI binary.\n\n"
+            @"Checked:\n"
+            @"  /usr/local/bin/whisper-cli\n"
+            @"  /opt/homebrew/bin/whisper-cli\n"
+            @"  MacWhisper.app/Contents/MacOS/whisper-cli\n\n"
+            @"Install via Homebrew: brew install whisper-cpp\n"
+            @"Or switch to the Parakeet engine which requires no extra setup."];
+        SpliceKit_log(@"[Transcript] ERROR: whisper-cli not found in any standard location");
+        return;
+    }
+
+    // Collect clips from timeline (same as Parakeet)
+    __block NSArray *clips = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id timeline = [self getActiveTimelineModule];
+            if (!timeline) {
+                [self setErrorState:@"No active timeline. Open a project first."];
+                return;
+            }
+            if ([timeline respondsToSelector:@selector(sequenceFrameDuration)]) {
+                SpliceKitTranscript_CMTime fd = ((SpliceKitTranscript_CMTime (*)(id, SEL))STRET_MSG)(
+                    timeline, @selector(sequenceFrameDuration));
+                if (fd.timescale > 0 && fd.value > 0) {
+                    self.frameRate = (double)fd.timescale / fd.value;
+                }
+            }
+            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+            if (!sequence) { [self setErrorState:@"No sequence in timeline."]; return; }
+            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
+                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
+            NSString *collectError = nil;
+            clips = [self collectClipInfosForSequence:sequence
+                                         primaryObject:primaryObj
+                                          errorMessage:&collectError];
+            if (!clips) {
+                [self setErrorState:collectError ?: @"No items on timeline."];
+            }
+        } @catch (NSException *e) {
+            [self setErrorState:[NSString stringWithFormat:@"Error reading timeline: %@", e.reason]];
+        }
+    });
+
+    if (!clips || clips.count == 0) {
+        if (self.status != SpliceKitTranscriptStatusError) {
+            [self setErrorState:@"No media clips found on timeline."];
+        }
+        return;
+    }
+
+    // Filter clips (same logic as Parakeet)
+    NSMutableArray *transcribableClips = [NSMutableArray array];
+    for (NSDictionary *clipInfo in clips) {
+        if (!clipInfo[@"mediaURL"]) continue;
+        double dur = [clipInfo[@"duration"] doubleValue];
+        if (dur < 0.5) continue;
+        [transcribableClips addObject:clipInfo];
+    }
+
+    // Deduplicate
+    {
+        NSMutableArray *deduped = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *clipInfo in transcribableClips) {
+            NSURL *mediaURL = clipInfo[@"mediaURL"];
+            double trimStart = [clipInfo[@"trimStart"] doubleValue];
+            double duration = [clipInfo[@"duration"] doubleValue];
+            NSString *key = [NSString stringWithFormat:@"%@|%.2f|%.2f", mediaURL.path, trimStart, duration];
+            if ([seen containsObject:key]) continue;
+            [seen addObject:key];
+            [deduped addObject:clipInfo];
+        }
+        transcribableClips = deduped;
+    }
+
+    if (transcribableClips.count == 0) {
+        [self setErrorState:@"No transcribable clips found on timeline."];
+        return;
+    }
+
+    [self.mutableWords removeAllObjects];
+    [self.mutableSilences removeAllObjects];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateStatusUI:[NSString stringWithFormat:@"Transcribing %lu clips with WhisperKit...",
+            (unsigned long)transcribableClips.count]];
+        self.progressBar.hidden = NO;
+        self.progressBar.indeterminate = YES;
+        [self.progressBar startAnimation:nil];
+    });
+
+    // Process each unique source file
+    NSMutableOrderedSet *uniqueFiles = [NSMutableOrderedSet orderedSet];
+    for (NSDictionary *clipInfo in transcribableClips) {
+        NSURL *mediaURL = clipInfo[@"mediaURL"];
+        [uniqueFiles addObject:mediaURL.path];
+    }
+
+    SpliceKit_log(@"[Transcript] WhisperKit: %lu clips, %lu unique source files",
+        (unsigned long)transcribableClips.count, (unsigned long)uniqueFiles.count);
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSMutableArray *allWords = [NSMutableArray array];
+
+        NSUInteger fileIndex = 0;
+        for (NSString *filePath in uniqueFiles) {
+            fileIndex++;
+            SpliceKit_log(@"[Transcript] WhisperKit processing file %lu/%lu: %@",
+                (unsigned long)fileIndex, (unsigned long)uniqueFiles.count,
+                [filePath lastPathComponent]);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self updateStatusUI:[NSString stringWithFormat:
+                    @"WhisperKit: transcribing file %lu of %lu...",
+                    (unsigned long)fileIndex, (unsigned long)uniqueFiles.count]];
+            });
+
+            // Build whisper-cli arguments
+            // Output as JSON with word-level timestamps
+            NSString *outputDir = NSTemporaryDirectory();
+            NSArray *args = @[
+                @"-m", modelPath,
+                @"-f", filePath,
+                @"--output-json",
+                @"--word-timestamps", @"true",
+                @"--output-dir", outputDir,
+                @"--no-prints",
+            ];
+
+            NSTask *task = [[NSTask alloc] init];
+            task.launchPath = whisperCLI;
+            task.arguments = args;
+
+            NSPipe *stdoutPipe = [NSPipe pipe];
+            NSPipe *stderrPipe = [NSPipe pipe];
+            task.standardOutput = stdoutPipe;
+            task.standardError = stderrPipe;
+
+            SpliceKit_log(@"[Transcript] WhisperKit launch: %@ %@",
+                whisperCLI, [args componentsJoinedByString:@" "]);
+
+            @try {
+                [task launch];
+                [task waitUntilExit];
+            } @catch (NSException *e) {
+                SpliceKit_log(@"[Transcript] WhisperKit task exception: %@", e.reason);
+                continue;
+            }
+
+            NSData *stdoutData = [stdoutPipe.fileHandleForReading readDataToEndOfFile];
+            NSData *stderrData = [stderrPipe.fileHandleForReading readDataToEndOfFile];
+            NSString *stdoutStr = [[NSString alloc] initWithData:stdoutData encoding:NSUTF8StringEncoding] ?: @"";
+            NSString *stderrStr = [[NSString alloc] initWithData:stderrData encoding:NSUTF8StringEncoding] ?: @"";
+
+            if (task.terminationStatus != 0) {
+                SpliceKit_log(@"[Transcript] WhisperKit exit code %d for %@",
+                    task.terminationStatus, [filePath lastPathComponent]);
+                SpliceKit_log(@"[Transcript] WhisperKit stderr: %@", stderrStr);
+                continue;
+            }
+
+            // Try to find the output JSON file (whisper-cpp names it <input>.json)
+            NSString *baseName = [[filePath lastPathComponent] stringByDeletingPathExtension];
+            NSString *jsonPath = [outputDir stringByAppendingPathComponent:
+                [baseName stringByAppendingPathExtension:@"json"]];
+
+            NSData *jsonData = nil;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:jsonPath]) {
+                jsonData = [NSData dataWithContentsOfFile:jsonPath];
+                SpliceKit_log(@"[Transcript] WhisperKit JSON output: %@", jsonPath);
+            } else if (stdoutStr.length > 0) {
+                // Some builds write JSON to stdout
+                jsonData = [stdoutStr dataUsingEncoding:NSUTF8StringEncoding];
+                SpliceKit_log(@"[Transcript] WhisperKit using stdout JSON (%lu bytes)",
+                    (unsigned long)jsonData.length);
+            }
+
+            if (!jsonData) {
+                SpliceKit_log(@"[Transcript] WhisperKit: no output JSON for %@", [filePath lastPathComponent]);
+                continue;
+            }
+
+            NSError *parseError = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&parseError];
+            if (!parsed) {
+                SpliceKit_log(@"[Transcript] WhisperKit JSON parse error: %@", parseError);
+                continue;
+            }
+
+            // Map whisper-cpp JSON → SpliceKitTranscriptWord objects
+            // whisper-cpp word-level format:
+            //   { "transcription": [ { "offsets": { "from": ms, "to": ms }, "text": "...",
+            //                          "tokens": [ { "text": "...", "offsets": { "from": ms, "to": ms }, "p": 0.9 } ] } ] }
+            NSArray *segments = nil;
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                segments = parsed[@"transcription"];
+            }
+            if (!segments) {
+                SpliceKit_log(@"[Transcript] WhisperKit: no 'transcription' key in JSON");
+                continue;
+            }
+
+            // Find timeline offset for this file
+            double timelineOffset = 0;
+            double trimStart = 0;
+            for (NSDictionary *clipInfo in transcribableClips) {
+                NSURL *mediaURL = clipInfo[@"mediaURL"];
+                if ([mediaURL.path isEqualToString:filePath]) {
+                    timelineOffset = [clipInfo[@"timelineStart"] doubleValue];
+                    trimStart = [clipInfo[@"trimStart"] doubleValue];
+                    break;
+                }
+            }
+
+            for (NSDictionary *segment in segments) {
+                if (![segment isKindOfClass:[NSDictionary class]]) continue;
+                NSArray *tokens = segment[@"tokens"];
+                if (![tokens isKindOfClass:[NSArray class]]) continue;
+
+                for (NSDictionary *token in tokens) {
+                    if (![token isKindOfClass:[NSDictionary class]]) continue;
+                    NSString *text = token[@"text"];
+                    if (![text isKindOfClass:[NSString class]]) continue;
+                    text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    if (text.length == 0 || [text hasPrefix:@"["] || [text hasPrefix:@"<"]) continue;
+
+                    NSDictionary *offsets = token[@"offsets"];
+                    double fromMs = [offsets[@"from"] doubleValue];
+                    double toMs   = [offsets[@"to"]   doubleValue];
+                    double startSec = (fromMs / 1000.0) + trimStart;
+                    double endSec   = (toMs   / 1000.0) + trimStart;
+                    double duration = MAX(0.0, endSec - startSec);
+
+                    double confidence = 0.9;
+                    if ([token[@"p"] isKindOfClass:[NSNumber class]]) {
+                        confidence = [token[@"p"] doubleValue];
+                    }
+
+                    SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
+                    word.text = text;
+                    word.startTime = timelineOffset + startSec;
+                    word.duration  = duration;
+                    word.endTime   = word.startTime + duration;
+                    word.confidence = confidence;
+                    word.sourceMediaPath = filePath;
+                    word.sourceMediaOffset = startSec;
+                    word.sourceMediaTime = startSec;
+                    word.clipTimelineStart = timelineOffset;
+
+                    @synchronized (allWords) {
+                        word.wordIndex = allWords.count;
+                        [allWords addObject:word];
+                    }
+                }
+            }
+
+            // Clean up temp JSON
+            if ([[NSFileManager defaultManager] fileExistsAtPath:jsonPath]) {
+                [[NSFileManager defaultManager] removeItemAtPath:jsonPath error:nil];
+            }
+        }
+
+        // Deliver results on main thread
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (allWords.count == 0) {
+                [self setErrorState:@"WhisperKit returned no words. Check the log for details."];
+                return;
+            }
+
+            // Re-index
+            for (NSUInteger i = 0; i < allWords.count; i++) {
+                ((SpliceKitTranscriptWord *)allWords[i]).wordIndex = i;
+            }
+
+            [self.mutableWords addObjectsFromArray:allWords];
+            [self detectSilences];
+            [self rebuildTextView];
+            self.status = SpliceKitTranscriptStatusReady;
+            self.progressBar.hidden = YES;
+            [self.progressBar stopAnimation:nil];
+            [self updateStatusUI:[NSString stringWithFormat:@"%lu words (WhisperKit large-v3)",
+                (unsigned long)self.mutableWords.count]];
+            [self persistCurrentTranscriptForSequence];
+            SpliceKit_log(@"[Transcript] WhisperKit complete: %lu words", (unsigned long)allWords.count);
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
+        });
     });
 }
 
@@ -5074,7 +5422,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     state[@"silenceThreshold"] = @(self.silenceThreshold);
     state[@"frameRate"] = @(self.frameRate);
     state[@"engine"] = (self.engine == SpliceKitTranscriptEngineFCPNative) ? @"fcpNative" :
-                       (self.engine == SpliceKitTranscriptEngineParakeet) ? @"parakeet" : @"appleSpeech";
+                       (self.engine == SpliceKitTranscriptEngineParakeet) ? @"parakeet" :
+                       (self.engine == SpliceKitTranscriptEngineWhisperKit) ? @"whisperKit" : @"appleSpeech";
     if (self.engine == SpliceKitTranscriptEngineParakeet) {
         state[@"parakeetModel"] = self.parakeetModelVersion ?: @"v3";
     }

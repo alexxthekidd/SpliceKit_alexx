@@ -6484,6 +6484,11 @@ def set_transcript_engine(engine: str) -> str:
         engine: One of:
             - "fcpNative": FCP's built-in AASpeechAnalyzer
             - "appleSpeech": Apple's SFSpeechRecognizer (slower, network-capable)
+            - "parakeet": NVIDIA Parakeet TDT v3 (multilingual, on-device via FluidAudio)
+            - "parakeetV2": NVIDIA Parakeet v2 (English-optimized, on-device via FluidAudio)
+            - "whisperKit": WhisperKit CoreML on-device (openai_whisper-large-v3-v20240930,
+              requires whisper-cli binary; model path: ~/Library/Application Support/MacWhisper/
+              models/whisperkit/models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3-v20240930)
     """
     r = bridge.call("transcript.setEngine", engine=engine)
     if _err(r):
